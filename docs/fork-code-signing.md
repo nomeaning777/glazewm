@@ -30,14 +30,15 @@ workflow on a tag: the subject changes and authentication fails.
    token, derives the certificate (see below), signs with
    [Jsign](https://ebourg.github.io/jsign/) and adds an RFC 3161 timestamp.
    It then verifies the result with `osslsigncode`, pinned to the
-   certificate, and checks that a modified copy is rejected. The artifact
-   is uploaded only after these checks pass.
-3. `verify-x64-windows` (Windows) checks the uploaded artifact with
+   certificate, and checks that a modified copy is rejected. Only then does
+   it hand the files to the next job as `glazewm-x64-unverified`, kept for
+   one day.
+3. `verify-x64-windows` (Windows) checks them with
    `Get-AuthenticodeSignature`, with the certificate trusted on the
    disposable runner only, and checks that a modified copy reports
-   `HashMismatch`.
+   `HashMismatch`. Only then does it upload `glazewm-x64-signed`.
 
-Treat a run as signed only when all three jobs succeed.
+A run that fails at any step leaves no `glazewm-x64-signed` artifact.
 
 ## Artifact
 
