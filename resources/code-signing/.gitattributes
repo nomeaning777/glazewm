@@ -1,2 +1,4 @@
 # Keep the certificate byte-identical to the published one.
 code-signing.cer -text
+# Bash needs LF line endings.
+sign.sh text eol=lf

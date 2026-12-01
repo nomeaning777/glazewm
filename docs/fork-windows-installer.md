@@ -43,7 +43,8 @@ Azure Key Vault certificate — no code changes are required. Values are
 never printed to logs (GitHub redacts anything sourced from `secrets.*`,
 and the script never echoes them).
 
-To sign the executables with this fork's Cloud KMS key instead, see
+To build signed executables and installers with this fork's Cloud KMS key
+instead, see
 [`fork-code-signing.md`](fork-code-signing.md).
 
 ## Unsigned builds intentionally disable UIAccess

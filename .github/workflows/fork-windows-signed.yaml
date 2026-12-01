@@ -1,9 +1,14 @@
 # Fork-local workflow (not present upstream).
 #
 # Builds `glazewm.exe` (with UIAccess enabled), `glazewm-cli.exe` and
-# `glazewm-watcher.exe` for x64 and arm64 from this fork's `main`, and
-# signs them with the Cloud KMS code signing key. The signed artifacts are
-# only uploaded after both `osslsigncode` and Windows verify them.
+# `glazewm-watcher.exe` for x64 and arm64 from this fork's `main`, signs
+# them with the Cloud KMS code signing key, and then packages and signs the
+# installers. Signed artifacts are only uploaded after both `osslsigncode`
+# and Windows verify them.
+#
+# Jobs that hold the signing permission run on Linux and only use pinned
+# signing tools. Building, WiX and downloads happen in Windows jobs without
+# it, which is why the installer steps alternate between the two.
 #
 # See `docs/fork-code-signing.md` for usage and verification.
 name: Fork Windows signed build (Cloud KMS)
@@ -32,9 +37,17 @@ env:
   # Public certificate for `KMS_KEY_VERSION`, issued once and kept as is.
   CERTIFICATE: resources/code-signing/code-signing.cer
   EXECUTABLES: glazewm.exe glazewm-cli.exe glazewm-watcher.exe
+  INSTALLERS: installer-x64.msi installer-arm64.msi installer-universal.exe
   JSIGN_VERSION: "7.6"
   JSIGN_SHA256: 6cf58aa080e7ff82656f320cff8d4a3bff30408df8766806dcba3740dd839fa5
   TIMESTAMP_URL: http://timestamp.digicert.com
+  WIX_VERSION: 5.0.0
+  # The universal installer bundles Zebar, signed by its upstream publisher.
+  # Pinned so that the bundle signature only ever covers these files.
+  ZEBAR_X64_MSI_URL: https://github.com/glzr-io/zebar/releases/download/v3.3.1/zebar-v3.3.1-opt1-x64.msi
+  ZEBAR_X64_MSI_SHA256: 1d5584be8def58f828d55ed09cee52fe80fdd60ea118141f37963aa80e902c28
+  ZEBAR_ARM64_MSI_URL: https://github.com/glzr-io/zebar/releases/download/v3.3.1/zebar-v3.3.1-opt2-arm64.msi
+  ZEBAR_ARM64_MSI_SHA256: 8d1f9351da529aad5582148f3ea41046352560473a2c321a7f7f2bd7312d9e1e
 
 jobs:
   # Runs without signing permissions, so build scripts of dependencies
@@ -154,82 +167,13 @@ jobs:
           create_credentials_file: false
           export_environment_variables: false
 
-      # Jsign does not check that the certificate belongs to the key, so
-      # compare the pinned certificate with the KMS public key first.
-      - name: Check the certificate against the KMS key
+      - name: Sign and verify the executables
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          JSIGN_JAR: ${{ runner.temp }}/jsign.jar
         run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/certificate"
-          mkdir -p "$work"
-
-          # Passes the token through a file descriptor instead of argv.
-          curl --silent --show-error --fail-with-body \
-            --header @<(printf 'Authorization: Bearer %s\n' "$ACCESS_TOKEN") \
-            "https://cloudkms.googleapis.com/v1/$KMS_KEY_RING/cryptoKeys/$KMS_KEY_VERSION/publicKey" \
-            > "$work/public-key.json"
-          jq --exit-status '.algorithm == "RSA_SIGN_PKCS1_3072_SHA256"' "$work/public-key.json"
-          jq --raw-output .pem "$work/public-key.json" \
-            | openssl pkey -pubin -outform DER -out "$work/kms-public-key.der"
-          openssl x509 -in "$CERTIFICATE" -noout -pubkey \
-            | openssl pkey -pubin -outform DER -out "$work/certificate-public-key.der"
-          if ! cmp --silent "$work/kms-public-key.der" "$work/certificate-public-key.der"; then
-            echo "::error::$CERTIFICATE does not match the public key of $KMS_KEY_VERSION."
-            exit 1
-          fi
-
-          # Also fails once the certificate has expired.
-          openssl verify -check_ss_sig -x509_strict -CAfile "$CERTIFICATE" "$CERTIFICATE"
-          openssl x509 -in "$CERTIFICATE" -noout -subject -serial -dates -fingerprint -sha256
-          cp "$CERTIFICATE" out/code-signing.cer
-
-      - name: Sign the executables
-        env:
-          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
-        run: |
-          set -euo pipefail
           read -r -a executables <<< "$EXECUTABLES"
-          java -jar "$RUNNER_TEMP/jsign.jar" \
-            --storetype GOOGLECLOUD \
-            --keystore "$KMS_KEY_RING" \
-            --storepass env:ACCESS_TOKEN \
-            --alias "$KMS_KEY_VERSION" \
-            --certfile out/code-signing.cer \
-            --tsaurl "$TIMESTAMP_URL" \
-            --tsmode RFC3161 \
-            "${executables[@]/#/out/}"
-
-      # osslsigncode is independent of Jsign. Pinning the leaf hash rejects
-      # signatures by any other certificate.
-      - name: Verify the signatures with osslsigncode
-        run: |
-          set -euo pipefail
-          fingerprint="$(openssl x509 -in out/code-signing.cer -noout -fingerprint -sha256 | cut -d= -f2 | tr -d :)"
-          verify() {
-            osslsigncode verify \
-              -CAfile out/code-signing.cer \
-              -TSA-CAfile /etc/ssl/certs/ca-certificates.crt \
-              -require-leaf-hash "sha256:$fingerprint" \
-              -in "$1"
-          }
-
-          read -r -a executables <<< "$EXECUTABLES"
-          for name in "${executables[@]}"; do
-            verify "out/$name"
-
-            # Flip one byte in the middle of the file, which the
-            # Authenticode hash covers, and expect verification to fail.
-            tampered="$RUNNER_TEMP/tampered-$name"
-            cp "out/$name" "$tampered"
-            python3 -c 'import sys; p, o = sys.argv[1], int(sys.argv[2]); d = bytearray(open(p, "rb").read()); d[o] ^= 0xFF; open(p, "wb").write(d)' \
-              "$tampered" "$(( $(stat --format=%s "$tampered") / 2 ))"
-            if verify "$tampered" > "$RUNNER_TEMP/tampered.log" 2>&1; then
-              echo "::error::osslsigncode accepted a modified $name."
-              exit 1
-            fi
-            grep --quiet MISMATCH "$RUNNER_TEMP/tampered.log"
-          done
+          bash resources/code-signing/sign.sh "${executables[@]/#/out/}"
 
       - name: Record the signing result
         env:
@@ -238,6 +182,7 @@ jobs:
         run: |
           set -euo pipefail
           read -r -a executables <<< "$EXECUTABLES"
+          cp "$CERTIFICATE" out/code-signing.cer
           cd out
           sha256sum "${executables[@]}" code-signing.cer > SHA256SUMS.txt
           {
@@ -332,6 +277,509 @@ jobs:
             signed/glazewm.exe
             signed/glazewm-cli.exe
             signed/glazewm-watcher.exe
+            signed/code-signing.cer
+            signed/SHA256SUMS.txt
+            signed/signing-record.txt
+
+  # Needs both architectures, so the installers only contain executables
+  # that passed signing and Windows verification in this run.
+  package-msi:
+    needs: verify-windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: glazewm-x64-signed
+          path: out/x64
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: glazewm-arm64-signed
+          path: out/arm64
+
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          wix extension add "WixToolset.UI.wixext/$env:WIX_VERSION" "WixToolset.Util.wixext/$env:WIX_VERSION"
+
+      # Same commands as `BuildInstallers` in `resources/scripts/package.ps1`.
+      - name: Build the MSI installers
+        env:
+          VERSION_NUMBER: ${{ inputs.version_number }}
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($arch in "x64", "arm64") {
+            wix build -arch $arch -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext `
+              -out "out/installer-$arch.msi" "resources/wix/standalone.wxs" "resources/wix/standalone-ui.wxs" `
+              -d VERSION_NUMBER="$env:VERSION_NUMBER" `
+              -d EXE_DIR="out/$arch"
+          }
+
+      - name: Check that each MSI contains the signed executables
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($arch in "x64", "arm64") {
+            $extracted = Join-Path $env:RUNNER_TEMP "msi-$arch"
+            wix msi decompile "out/installer-$arch.msi" -x $extracted -o (Join-Path $env:RUNNER_TEMP "msi-$arch.wxs")
+            $contents = Get-ChildItem $extracted -Recurse -File | Get-FileHash -Algorithm SHA256 | ForEach-Object Hash
+            foreach ($name in $env:EXECUTABLES -split ' ') {
+              $expected = (Get-FileHash "out/$arch/$name" -Algorithm SHA256).Hash
+              if ($contents -notcontains $expected) {
+                throw "installer-$arch.msi does not contain the signed $name"
+              }
+            }
+          }
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: installer-msi-unsigned
+          if-no-files-found: error
+          path: |
+            out/installer-x64.msi
+            out/installer-arm64.msi
+          retention-days: 1
+
+  sign-msi:
+    needs: package-msi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: installer-msi-unsigned
+          path: out
+
+      - name: Install Jsign and osslsigncode
+        run: |
+          set -euo pipefail
+          curl --silent --show-error --fail --location \
+            --output "$RUNNER_TEMP/jsign.jar" \
+            "https://github.com/ebourg/jsign/releases/download/$JSIGN_VERSION/jsign-$JSIGN_VERSION.jar"
+          echo "$JSIGN_SHA256  $RUNNER_TEMP/jsign.jar" | sha256sum --check --strict
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends osslsigncode
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        id: auth
+        with:
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_lifetime: 900s
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Sign and verify the MSI installers
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          JSIGN_JAR: ${{ runner.temp }}/jsign.jar
+        run: bash resources/code-signing/sign.sh out/installer-x64.msi out/installer-arm64.msi
+
+      # The bundle embeds these, and the last job verifies them on Windows.
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: installer-msi-unverified
+          if-no-files-found: error
+          path: |
+            out/installer-x64.msi
+            out/installer-arm64.msi
+          retention-days: 1
+
+  # Burn's engine has to be signed separately: detach it here, sign it in
+  # `sign-engine`, reattach it in `reattach-engine`, then sign the bundle.
+  package-bundle:
+    needs: sign-msi
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: installer-msi-unverified
+          path: out
+
+      - name: Download Zebar
+        shell: pwsh
+        run: |
+          $ProgressPreference = "SilentlyContinue"
+          foreach ($arch in "x64", "arm64") {
+            $url = [Environment]::GetEnvironmentVariable("ZEBAR_$($arch.ToUpper())_MSI_URL")
+            $expected = [Environment]::GetEnvironmentVariable("ZEBAR_$($arch.ToUpper())_MSI_SHA256")
+            $path = "out/zebar-$arch.msi"
+            Invoke-WebRequest $url -OutFile $path
+
+            $hash = (Get-FileHash $path -Algorithm SHA256).Hash
+            if ($hash -ne $expected) {
+              throw "zebar-$arch.msi has SHA-256 $hash, expected $expected"
+            }
+            $signature = Get-AuthenticodeSignature $path
+            if ($signature.Status -ne "Valid" -or $signature.SignerCertificate.Subject -notlike "CN=GLZR SOFTWARE PTE. LTD.,*") {
+              throw "Unexpected signature on zebar-$arch.msi: $($signature.Status) $($signature.SignerCertificate.Subject)"
+            }
+          }
+
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          wix extension add "WixToolset.BootstrapperApplications.wixext/$env:WIX_VERSION"
+
+      # Same commands as `BuildInstallers` in `resources/scripts/package.ps1`,
+      # except that the bundle is built under its final name, which Burn
+      # records as its executable name.
+      - name: Build the bundle and detach its engine
+        env:
+          VERSION_NUMBER: ${{ inputs.version_number }}
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          wix build -arch "x64" -ext WixToolset.BootstrapperApplications.wixext `
+            -out "bundle/installer-universal.exe" "resources/wix/bundle.wxs" `
+            -d VERSION_NUMBER="$env:VERSION_NUMBER"
+          wix burn detach "bundle/installer-universal.exe" -engine "bundle/engine.exe"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: installer-bundle-unsigned
+          if-no-files-found: error
+          path: |
+            bundle/installer-universal.exe
+            bundle/engine.exe
+          retention-days: 1
+
+  sign-engine:
+    needs: package-bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: installer-bundle-unsigned
+          path: out
+
+      - name: Install Jsign and osslsigncode
+        run: |
+          set -euo pipefail
+          curl --silent --show-error --fail --location \
+            --output "$RUNNER_TEMP/jsign.jar" \
+            "https://github.com/ebourg/jsign/releases/download/$JSIGN_VERSION/jsign-$JSIGN_VERSION.jar"
+          echo "$JSIGN_SHA256  $RUNNER_TEMP/jsign.jar" | sha256sum --check --strict
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends osslsigncode
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        id: auth
+        with:
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_lifetime: 900s
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Sign and verify the Burn engine
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          JSIGN_JAR: ${{ runner.temp }}/jsign.jar
+        run: bash resources/code-signing/sign.sh out/engine.exe
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: installer-engine-unverified
+          if-no-files-found: error
+          path: out/engine.exe
+          retention-days: 1
+
+  reattach-engine:
+    needs: sign-engine
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: installer-bundle-unsigned
+          path: bundle
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: installer-engine-unverified
+          path: engine
+
+      - name: Install WiX
+        run: dotnet tool install --global wix --version $env:WIX_VERSION
+
+      - name: Reattach the signed engine
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          wix burn reattach "bundle/installer-universal.exe" `
+            -engine "engine/engine.exe" `
+            -o "out/installer-universal.exe"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: installer-universal-unsigned
+          if-no-files-found: error
+          path: out/installer-universal.exe
+          retention-days: 1
+
+  sign-bundle:
+    needs: reattach-engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: installer-universal-unsigned
+          path: out
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: installer-msi-unverified
+          path: out
+
+      - name: Install Jsign and osslsigncode
+        run: |
+          set -euo pipefail
+          curl --silent --show-error --fail --location \
+            --output "$RUNNER_TEMP/jsign.jar" \
+            "https://github.com/ebourg/jsign/releases/download/$JSIGN_VERSION/jsign-$JSIGN_VERSION.jar"
+          echo "$JSIGN_SHA256  $RUNNER_TEMP/jsign.jar" | sha256sum --check --strict
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends osslsigncode
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        id: auth
+        with:
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_lifetime: 900s
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Sign and verify the bundle
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          JSIGN_JAR: ${{ runner.temp }}/jsign.jar
+        run: bash resources/code-signing/sign.sh out/installer-universal.exe
+
+      - name: Record the signing result
+        env:
+          VERSION_NUMBER: ${{ inputs.version_number }}
+        run: |
+          set -euo pipefail
+          read -r -a installers <<< "$INSTALLERS"
+          cp "$CERTIFICATE" out/code-signing.cer
+          cd out
+          sha256sum "${installers[@]}" code-signing.cer > SHA256SUMS.txt
+          {
+            echo "repository: $GITHUB_REPOSITORY"
+            echo "source_commit: $GITHUB_SHA"
+            echo "workflow_run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+            echo "version_number: $VERSION_NUMBER"
+            echo "kms_key_version: $KMS_KEY_RING/cryptoKeys/$KMS_KEY_VERSION"
+            echo "signer_certificate_sha256: $(openssl x509 -in code-signing.cer -noout -fingerprint -sha256 | cut -d= -f2)"
+            echo "signer_certificate_sha1: $(openssl x509 -in code-signing.cer -noout -fingerprint -sha1 | cut -d= -f2)"
+            for name in "${installers[@]}"; do
+              # For example `installer-x64.msi` becomes `installer_x64_msi_sha256`.
+              echo "$(echo "$name" | tr -- '-.' '__')_sha256: $(sha256sum "$name" | cut -d' ' -f1)"
+            done
+            echo "zebar_x64_msi_url: $ZEBAR_X64_MSI_URL"
+            echo "zebar_x64_msi_sha256: $ZEBAR_X64_MSI_SHA256"
+            echo "zebar_arm64_msi_url: $ZEBAR_ARM64_MSI_URL"
+            echo "zebar_arm64_msi_sha256: $ZEBAR_ARM64_MSI_SHA256"
+          } > signing-record.txt
+          {
+            echo '```'
+            cat signing-record.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Not verified on Windows yet, so keep it only until the next job.
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: glazewm-installers-unverified
+          if-no-files-found: error
+          path: |
+            out/installer-x64.msi
+            out/installer-arm64.msi
+            out/installer-universal.exe
+            out/code-signing.cer
+            out/SHA256SUMS.txt
+            out/signing-record.txt
+          retention-days: 1
+
+  # Checks the installers with Windows' own verifier and lets Burn unpack
+  # the signed bundle, then publishes them as signed. Trusting the
+  # certificate only affects this disposable runner.
+  verify-installers-windows:
+    needs: sign-bundle
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: glazewm-installers-unverified
+          path: signed
+
+      - name: Install WiX
+        run: dotnet tool install --global wix --version $env:WIX_VERSION
+
+      - name: Verify the installers
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+            (Resolve-Path "signed/code-signing.cer").Path)
+          Import-Certificate -FilePath "signed/code-signing.cer" -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+
+          function Assert-Signed([string] $path) {
+            $name = Split-Path $path -Leaf
+            $signature = Get-AuthenticodeSignature $path
+            if ($signature.Status -ne "Valid") {
+              throw "Expected a valid signature on $name, got $($signature.Status): $($signature.StatusMessage)"
+            }
+            if ($signature.SignerCertificate.Thumbprint -ne $certificate.Thumbprint) {
+              throw "$name is signed by $($signature.SignerCertificate.Thumbprint), expected $($certificate.Thumbprint)"
+            }
+            if ($null -eq $signature.TimeStamperCertificate) {
+              throw "Expected an RFC 3161 timestamp on $name"
+            }
+            Write-Output "Verified: $name signed by $($certificate.Subject) ($($certificate.Thumbprint))."
+          }
+
+          foreach ($name in $env:INSTALLERS -split ' ') {
+            $path = (Resolve-Path "signed/$name").Path
+            Assert-Signed $path
+
+            # An MSI signature covers its streams rather than the raw file, so
+            # modify the embedded cabinet. The bundle's hash covers its middle.
+            $bytes = [System.IO.File]::ReadAllBytes($path)
+            if ($name.EndsWith(".msi")) {
+              $offset = [System.Text.Encoding]::Latin1.GetString($bytes).IndexOf("MSCF", [System.StringComparison]::Ordinal)
+              if ($offset -lt 0) {
+                throw "No embedded cabinet in $name"
+              }
+              $offset += 64
+            } else {
+              $offset = [int]($bytes.Length / 2)
+            }
+            $bytes[$offset] = $bytes[$offset] -bxor 0xFF
+            $tampered = Join-Path $env:RUNNER_TEMP "tampered-$name"
+            [System.IO.File]::WriteAllBytes($tampered, $bytes)
+            $tamperedSignature = Get-AuthenticodeSignature $tampered
+            if ($tamperedSignature.Status -ne "HashMismatch") {
+              throw "Expected a modified $name to fail with HashMismatch, got $($tamperedSignature.Status)"
+            }
+          }
+
+          # Burn runs a copy of its engine, which it restores from the bundle
+          # with `CopyEngineWithSignatureFixup` in WiX's
+          # `src/burn/engine/cache.cpp`. Rebuild that copy the same way and
+          # check its own signature. `wix burn detach` cannot be used for this
+          # because it strips the engine's signature.
+          $bundle = [System.IO.File]::ReadAllBytes((Resolve-Path "signed/installer-universal.exe").Path)
+          $pe = [BitConverter]::ToInt32($bundle, 0x3C)
+          $optionalHeader = $pe + 24
+          $dataDirectories = $optionalHeader + $(if ([BitConverter]::ToUInt16($bundle, $optionalHeader) -eq 0x20B) { 112 } else { 96 })
+          $certificateTable = $dataDirectories + 4 * 8
+          $sectionTable = $optionalHeader + [BitConverter]::ToUInt16($bundle, $pe + 20)
+          $burnSection = $null
+          for ($i = 0; $i -lt [BitConverter]::ToUInt16($bundle, $pe + 6); $i++) {
+            $entry = $sectionTable + 40 * $i
+            if ([System.Text.Encoding]::ASCII.GetString($bundle, $entry, 8).TrimEnd([char]0) -eq ".wixburn") {
+              $burnSection = [BitConverter]::ToInt32($bundle, $entry + 20)
+            }
+          }
+          if ($null -eq $burnSection) {
+            throw "No .wixburn section in installer-universal.exe"
+          }
+          # `dwOriginalChecksum`, `dwOriginalSignatureOffset` and
+          # `dwOriginalSignatureSize` in `BURN_SECTION_HEADER`.
+          $originals = $burnSection + 28
+          $signatureOffset = [BitConverter]::ToInt32($bundle, $originals + 4)
+          $signatureSize = [BitConverter]::ToInt32($bundle, $originals + 8)
+          if ($signatureOffset -eq 0) {
+            throw "The engine inside installer-universal.exe is not signed"
+          }
+          $engine = [byte[]]::new($signatureOffset + $signatureSize)
+          [Array]::Copy($bundle, $engine, $engine.Length)
+          [Array]::Copy($bundle, $originals, $engine, $optionalHeader + 64, 4)
+          [Array]::Copy($bundle, $originals + 4, $engine, $certificateTable, 8)
+          [Array]::Clear($engine, $originals, 12)
+          $enginePath = Join-Path $env:RUNNER_TEMP "engine.exe"
+          [System.IO.File]::WriteAllBytes($enginePath, $engine)
+          Assert-Signed $enginePath
+
+          # Check that Burn starts from the signed bundle and reads its embedded
+          # manifest. `/layout` only copies the bundle, since all payloads are
+          # inside it.
+          $layout = Join-Path $env:RUNNER_TEMP "layout"
+          $log = Join-Path $env:RUNNER_TEMP "layout.log"
+          $process = Start-Process (Resolve-Path "signed/installer-universal.exe").Path -ArgumentList "/layout", $layout, "/quiet", "/log", $log -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            Get-Content $log
+            throw "Burn failed to lay out the bundle with exit code $($process.ExitCode)"
+          }
+
+          # Check that the bundle embeds exactly the signed MSIs and the pinned
+          # Zebar MSIs, recognizing MSIs by their compound file signature.
+          $extracted = Join-Path $env:RUNNER_TEMP "extracted"
+          wix burn extract "signed/installer-universal.exe" -o $extracted
+          $compoundFile = [byte[]](0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1)
+          $actual = @(Get-ChildItem $extracted -Recurse -File |
+            Where-Object { [System.Linq.Enumerable]::SequenceEqual([byte[]](Get-Content $_.FullName -AsByteStream -TotalCount 8), $compoundFile) } |
+            Get-FileHash -Algorithm SHA256 | ForEach-Object Hash | Sort-Object)
+          $expected = @(
+            (Get-FileHash "signed/installer-x64.msi" -Algorithm SHA256).Hash
+            (Get-FileHash "signed/installer-arm64.msi" -Algorithm SHA256).Hash
+            $env:ZEBAR_X64_MSI_SHA256.ToUpper()
+            $env:ZEBAR_ARM64_MSI_SHA256.ToUpper()
+          ) | Sort-Object
+          if (Compare-Object $expected $actual) {
+            throw "The bundle's MSIs ($($actual -join ', ')) differ from the expected ones ($($expected -join ', '))"
+          }
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: glazewm-installers-signed
+          if-no-files-found: error
+          path: |
+            signed/installer-x64.msi
+            signed/installer-arm64.msi
+            signed/installer-universal.exe
             signed/code-signing.cer
             signed/SHA256SUMS.txt
             signed/signing-record.txt
