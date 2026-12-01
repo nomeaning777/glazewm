@@ -24,13 +24,13 @@ workflow on a tag: the subject changes and authentication fails.
 
 ## Jobs
 
-Jobs that hold the signing permission run on Linux and only use pinned
-signing tools: they check the pinned certificate against the KMS key, sign
-with [Jsign](https://ebourg.github.io/jsign/), add an RFC 3161 timestamp,
-verify the result with `osslsigncode`, pinned to the certificate, and check
-that a modified copy is rejected (`resources/code-signing/sign.sh`).
-Building, WiX and downloads happen in Windows jobs without that
-permission. Files passed between jobs before their final check are kept
+Jobs that hold the signing permission run on Linux. They install
+[Jsign](https://ebourg.github.io/jsign/), pinned by SHA-256, and
+`osslsigncode` from the Ubuntu packages. They check the pinned certificate
+against the KMS key, sign with Jsign, add an RFC 3161 timestamp, verify the
+result with `osslsigncode`, pinned to the certificate, and check that a
+modified copy is rejected (`resources/code-signing/sign.sh`). Building,
+WiX and the Zebar download happen in Windows jobs without that permission. Files passed between jobs before their final check are kept
 for one day only.
 
 ### Executables
