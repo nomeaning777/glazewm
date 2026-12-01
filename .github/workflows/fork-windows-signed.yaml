@@ -1,0 +1,290 @@
+# Fork-local workflow (not present upstream).
+#
+# Builds `glazewm.exe` (x64) with UIAccess enabled from this fork's `main`
+# and signs it with the Cloud KMS code signing key. The signed artifact is
+# only uploaded after both `osslsigncode` and Windows verify it.
+#
+# See `docs/fork-code-signing.md` for usage and verification.
+name: Fork Windows signed build (Cloud KMS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_number:
+        type: string
+        default: 0.0.0
+        description: Version number to use for the build (e.g. `1.0.0`).
+
+permissions:
+  contents: read
+
+env:
+  # Outputs of the `code-signing` Pulumi stack that manages the key. The
+  # service account only trusts OIDC tokens from this repository's `main`
+  # branch without an `environment:`.
+  WORKLOAD_IDENTITY_PROVIDER: projects/605686903571/locations/global/workloadIdentityPools/github-actions/providers/my-repo
+  SERVICE_ACCOUNT: code-signing@nomeaning-home-lab.iam.gserviceaccount.com
+  KMS_KEY_RING: projects/nomeaning-home-lab/locations/asia/keyRings/code-signing
+  # An explicit version lets Jsign skip listing versions, which the
+  # service account is not allowed to do.
+  KMS_KEY_VERSION: windows/cryptoKeyVersions/1
+  JSIGN_VERSION: "7.6"
+  JSIGN_SHA256: 6cf58aa080e7ff82656f320cff8d4a3bff30408df8766806dcba3740dd839fa5
+  TIMESTAMP_URL: http://timestamp.digicert.com
+
+jobs:
+  # Runs without signing permissions, so build scripts of dependencies
+  # never get a chance to request an OIDC token.
+  build-x64:
+    if: github.repository == 'nomeaning777/glazewm'
+    runs-on: windows-latest
+    steps:
+      - name: Require the main branch
+        if: github.ref != 'refs/heads/main'
+        shell: bash
+        run: |
+          echo "::error::Signed builds only run from refs/heads/main, not $GITHUB_REF."
+          exit 1
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@21dc36fb71dd22e3317045c0c31a3f4249868b17
+        with:
+          targets: x86_64-pc-windows-msvc
+          toolchain: nightly
+
+      # No build cache, so a signed binary only contains what this commit
+      # builds from scratch.
+      - name: Build glazewm.exe with UIAccess
+        env:
+          VERSION_NUMBER: ${{ inputs.version_number }}
+        shell: bash
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc --package wm --features ui_access
+
+      - name: Verify the manifest requests UIAccess
+        shell: pwsh
+        run: |
+          $bytes = [System.IO.File]::ReadAllBytes("target/x86_64-pc-windows-msvc/release/glazewm.exe")
+          $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+          if ($text -notmatch 'uiAccess="true"') {
+            throw 'Expected embedded manifest to declare uiAccess="true"'
+          }
+
+      # Does not launch without a signature, so keep it only until signing.
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: glazewm-x64-unsigned
+          if-no-files-found: error
+          path: target/x86_64-pc-windows-msvc/release/glazewm.exe
+          retention-days: 1
+
+  sign-x64:
+    needs: build-x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: glazewm-x64-unsigned
+          path: out
+
+      - name: Install Jsign and osslsigncode
+        run: |
+          set -euo pipefail
+          curl --silent --show-error --fail --location \
+            --output "$RUNNER_TEMP/jsign.jar" \
+            "https://github.com/ebourg/jsign/releases/download/$JSIGN_VERSION/jsign-$JSIGN_VERSION.jar"
+          echo "$JSIGN_SHA256  $RUNNER_TEMP/jsign.jar" | sha256sum --check --strict
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends osslsigncode
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        id: auth
+        with:
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_lifetime: 900s
+          create_credentials_file: false
+          export_environment_variables: false
+
+      # The certificate is derived deterministically from the KMS public key,
+      # so every run reproduces the same certificate. See
+      # `resources/scripts/code-signing-certificate.py`.
+      - name: Issue the code signing certificate
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/certificate"
+          mkdir -p "$work"
+
+          # Passes the token through a file descriptor instead of argv.
+          kms() {
+            curl --silent --show-error --fail-with-body \
+              --header @<(printf 'Authorization: Bearer %s\n' "$ACCESS_TOKEN") \
+              "https://cloudkms.googleapis.com/v1/$KMS_KEY_RING/cryptoKeys/$KMS_KEY_VERSION$1" \
+              "${@:2}"
+          }
+
+          kms /publicKey > "$work/public-key.json"
+          jq --exit-status '.algorithm == "RSA_SIGN_PKCS1_3072_SHA256"' "$work/public-key.json"
+          jq --raw-output .pem "$work/public-key.json" > "$work/public-key.pem"
+
+          python3 resources/scripts/code-signing-certificate.py tbs \
+            --public-key "$work/public-key.pem" --output "$work/tbs.der"
+
+          jq --null-input \
+            --arg digest "$(openssl dgst -sha256 -binary "$work/tbs.der" | base64 --wrap=0)" \
+            '{digest: {sha256: $digest}}' > "$work/sign-request.json"
+          kms :asymmetricSign \
+            --header 'Content-Type: application/json' \
+            --data "@$work/sign-request.json" \
+            | jq --raw-output --exit-status .signature \
+            | base64 --decode > "$work/tbs.sig"
+
+          python3 resources/scripts/code-signing-certificate.py assemble \
+            --tbs "$work/tbs.der" --signature "$work/tbs.sig" --output out/code-signing.cer
+
+          # The self-signature only verifies if the KMS key matches the
+          # public key embedded in the certificate.
+          openssl verify -check_ss_sig -x509_strict -CAfile out/code-signing.cer out/code-signing.cer
+          openssl x509 -in out/code-signing.cer -noout -subject -serial -dates -fingerprint -sha256
+
+      - name: Sign glazewm.exe
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          java -jar "$RUNNER_TEMP/jsign.jar" \
+            --storetype GOOGLECLOUD \
+            --keystore "$KMS_KEY_RING" \
+            --storepass env:ACCESS_TOKEN \
+            --alias "$KMS_KEY_VERSION" \
+            --certfile out/code-signing.cer \
+            --tsaurl "$TIMESTAMP_URL" \
+            --tsmode RFC3161 \
+            out/glazewm.exe
+
+      # osslsigncode is independent of Jsign. Pinning the leaf hash rejects
+      # signatures by any other certificate.
+      - name: Verify the signature with osslsigncode
+        run: |
+          set -euo pipefail
+          fingerprint="$(openssl x509 -in out/code-signing.cer -noout -fingerprint -sha256 | cut -d= -f2 | tr -d :)"
+          verify() {
+            osslsigncode verify \
+              -CAfile out/code-signing.cer \
+              -TSA-CAfile /etc/ssl/certs/ca-certificates.crt \
+              -require-leaf-hash "sha256:$fingerprint" \
+              -in "$1"
+          }
+
+          verify out/glazewm.exe
+
+          # Flip one byte in the middle of the file, which the Authenticode
+          # hash covers, and expect verification to fail.
+          tampered="$RUNNER_TEMP/tampered.exe"
+          cp out/glazewm.exe "$tampered"
+          python3 -c 'import sys; p, o = sys.argv[1], int(sys.argv[2]); d = bytearray(open(p, "rb").read()); d[o] ^= 0xFF; open(p, "wb").write(d)' \
+            "$tampered" "$(( $(stat --format=%s "$tampered") / 2 ))"
+          if verify "$tampered" > "$RUNNER_TEMP/tampered.log" 2>&1; then
+            echo "::error::osslsigncode accepted a modified glazewm.exe."
+            exit 1
+          fi
+          grep --quiet MISMATCH "$RUNNER_TEMP/tampered.log"
+
+      - name: Record the signing result
+        env:
+          VERSION_NUMBER: ${{ inputs.version_number }}
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum glazewm.exe code-signing.cer > SHA256SUMS.txt
+          {
+            echo "repository: $GITHUB_REPOSITORY"
+            echo "source_commit: $GITHUB_SHA"
+            echo "workflow_run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+            echo "version_number: $VERSION_NUMBER"
+            echo "kms_key_version: $KMS_KEY_RING/cryptoKeys/$KMS_KEY_VERSION"
+            echo "signer_certificate_sha256: $(openssl x509 -in code-signing.cer -noout -fingerprint -sha256 | cut -d= -f2)"
+            echo "signer_certificate_sha1: $(openssl x509 -in code-signing.cer -noout -fingerprint -sha1 | cut -d= -f2)"
+            echo "glazewm_exe_sha256: $(sha256sum glazewm.exe | cut -d' ' -f1)"
+          } > signing-record.txt
+          {
+            echo '```'
+            cat signing-record.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Not verified on Windows yet, so keep it only until the next job.
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: glazewm-x64-unverified
+          if-no-files-found: error
+          path: |
+            out/glazewm.exe
+            out/code-signing.cer
+            out/SHA256SUMS.txt
+            out/signing-record.txt
+          retention-days: 1
+
+  # Checks the artifact with Windows' own verifier, as users see it, and
+  # only then publishes it as signed. Trusting the certificate only affects
+  # this disposable runner.
+  verify-x64-windows:
+    needs: sign-x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: glazewm-x64-unverified
+          path: signed
+
+      - name: Verify the signature with Get-AuthenticodeSignature
+        shell: pwsh
+        run: |
+          $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+            (Resolve-Path "signed/code-signing.cer").Path)
+          Import-Certificate -FilePath "signed/code-signing.cer" -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+
+          $signature = Get-AuthenticodeSignature "signed/glazewm.exe"
+          if ($signature.Status -ne "Valid") {
+            throw "Expected a valid signature, got $($signature.Status): $($signature.StatusMessage)"
+          }
+          if ($signature.SignerCertificate.Thumbprint -ne $certificate.Thumbprint) {
+            throw "Signed by $($signature.SignerCertificate.Thumbprint), expected $($certificate.Thumbprint)"
+          }
+          if ($null -eq $signature.TimeStamperCertificate) {
+            throw "Expected an RFC 3161 timestamp"
+          }
+
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path "signed/glazewm.exe").Path)
+          $offset = [int]($bytes.Length / 2)
+          $bytes[$offset] = $bytes[$offset] -bxor 0xFF
+          $tampered = Join-Path $env:RUNNER_TEMP "tampered.exe"
+          [System.IO.File]::WriteAllBytes($tampered, $bytes)
+          $tamperedSignature = Get-AuthenticodeSignature $tampered
+          if ($tamperedSignature.Status -ne "HashMismatch") {
+            throw "Expected a modified copy to fail with HashMismatch, got $($tamperedSignature.Status)"
+          }
+
+          Write-Output "Verified: signed by $($certificate.Subject) ($($certificate.Thumbprint))."
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: glazewm-x64-signed
+          if-no-files-found: error
+          path: |
+            signed/glazewm.exe
+            signed/code-signing.cer
+            signed/SHA256SUMS.txt
+            signed/signing-record.txt
