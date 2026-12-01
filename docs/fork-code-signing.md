@@ -73,7 +73,9 @@ It was issued once with the KMS key itself, in
 [run 46561545039](https://github.com/nomeaning777/glazewm/actions/runs/46561545039),
 and is kept unchanged. The `.gitattributes` next to it stops Git from
 converting its line endings, so the published copy stays byte-identical.
-Replacing it means everyone has to trust the new certificate again.
+Replacing it means everyone has to trust the new certificate again. The
+script that built it, `resources/scripts/code-signing-certificate.py`, is
+in commit `fdd93165` if a new certificate is ever needed.
 
 The KMS key is shared by the owner's Windows applications, so they can
 all use this certificate.
